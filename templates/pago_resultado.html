@@ -10,7 +10,7 @@
   <main class="contenedor">
     <div class="logo">💳</div>
     <h1>Estado de tu pago</h1>
-    <p class="pago-subtexto">Wompi Sandbox · Sin dinero real</p>
+    <p class="pago-subtexto">{% if es_produccion %}Wompi · Pagos reales{% else %}Wompi Sandbox · Sin dinero real{% endif %}</p>
     <div class="deuda">
       <p>{{ mensaje }}</p>
       {% if pago %}

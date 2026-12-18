@@ -1,6 +1,6 @@
 <section class="historial-pagos" id="mis-pagos">
   <h2>Historial de pagos</h2>
-  <p class="pago-subtexto">Pruebas de Wompi; no corresponden a dinero real.</p>
+  <p class="pago-subtexto">{% if es_produccion %}Pagos registrados mediante Wompi.{% else %}Pruebas de Wompi; no corresponden a dinero real.{% endif %}</p>
   {% for p in pagos %}
   <article class="pago-registro">
     <div class="pago-registro-fila">

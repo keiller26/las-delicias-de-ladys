@@ -58,7 +58,7 @@
             <form method="POST" action="{{ url_for('iniciar_pago') }}" class="pago-form">
                 <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
                 <button type="submit" class="boton boton-nequi">💳 Pagar mi deuda</button>
-                <p class="pago-subtexto">Wompi · Modo de prueba, sin dinero real</p>
+                <p class="pago-subtexto">{% if es_produccion %}Pago seguro con Wompi{% else %}Wompi · Modo de prueba, sin dinero real{% endif %}</p>
             </form>
             {% elif deuda_total > 0 %}
             <p class="pago-subtexto">El pago en línea aún no está configurado.</p>

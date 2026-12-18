@@ -132,7 +132,7 @@
 
         <div class="admin-card">
             <span class="admin-icon">💳</span>
-            <div><p>Cobrado (Sandbox)</p><h2>${{ "{:,}".format(total_cobrado).replace(",", ".") }}</h2></div>
+            <div><p>Cobrado{% if not es_produccion %} (Sandbox){% endif %}</p><h2>${{ "{:,}".format(total_cobrado).replace(",", ".") }}</h2></div>
         </div>
         <div class="admin-card">
             <span class="admin-icon">💰</span>
