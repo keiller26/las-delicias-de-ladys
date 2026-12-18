@@ -1,16 +1,50 @@
 <section class="historial-pagos" id="mis-pagos">
   <h2>Historial de pagos</h2>
-  <p class="pago-subtexto">{% if es_produccion %}Pagos registrados mediante Wompi.{% else %}Pruebas de Wompi; no corresponden a dinero real.{% endif %}</p>
+  <p class="pago-subtexto">{% if es_produccion %}Pagos de Wompi y transferencias Bre-B.{% else %}Ambiente de prueba; no corresponde a dinero real.{% endif %}</p>
   {% for p in pagos %}
   <article class="pago-registro">
     <div class="pago-registro-fila">
       <strong>${{ "{:,}".format(p.monto).replace(",", ".") }}</strong>
       <span class="pago-estado {% if p.estado == 'APPROVED' %}aprobado{% elif p.estado in ['DECLINED','ERROR','VOIDED','EXPIRADO'] %}rechazado{% endif %}">
-        {{ {'APPROVED':'Aprobado','PENDING':'Pendiente','CREADO':'Sin confirmar','DECLINED':'Rechazado','ERROR':'Error','VOIDED':'Anulado','EXPIRADO':'Vencido'}.get(p.estado, p.estado) }}
+        {% if p.es_breb %}
+          {{ {'APPROVED':'Confirmado','PENDING':'Pendiente de revisión','DECLINED':'No confirmado','VOIDED':'Registro corregido'}.get(p.estado, p.estado) }}
+        {% else %}
+          {{ {'APPROVED':'Aprobado','PENDING':'Pendiente','CREADO':'Sin confirmar','DECLINED':'Rechazado','ERROR':'Error','VOIDED':'Anulado','EXPIRADO':'Vencido'}.get(p.estado, p.estado) }}
+        {% endif %}
       </span>
     </div>
-    <p class="pago-subtexto">{{ p.fecha.strftime("%d/%m/%Y %H:%M") }} UTC{% if p.metodo %} · {{ p.metodo }}{% endif %}</p>
+    <p class="pago-subtexto">{{ p.fecha.strftime("%d/%m/%Y %H:%M") }} UTC · {% if p.es_breb %}Bre-B{% else %}Wompi{% if p.metodo %} / {{ p.metodo }}{% endif %}{% endif %}</p>
     {% if p.transaccion_id %}<p class="pago-id">ID: {{ p.transaccion_id }}</p>{% endif %}
+    {% if p.es_breb %}
+      <p class="pago-id">Referencia: {{ p.referencia }}</p>
+      <p class="pago-subtexto">Fecha informada: {{ p.fecha_transferencia.strftime("%d/%m/%Y") }}</p>
+      {% if p.motivo %}<p class="pago-subtexto">Motivo: {{ p.motivo }}</p>{% endif %}
+      {% if p.fecha_confirmacion %}<p class="pago-subtexto">Confirmado: {{ p.fecha_confirmacion.strftime("%d/%m/%Y %H:%M") }} UTC</p>{% endif %}
+      {% if request.endpoint == "admin_ver_usuario" %}
+        {% if p.estado == "PENDING" %}
+        <form method="POST" action="{{ url_for('admin_gestionar_breb', pago_id=p.id, accion='aprobar') }}" class="consulta-pago">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <label><input style="width:auto" type="checkbox" name="verificado" value="1" required> Verifiqué en la cuenta receptora que esta transferencia corresponde a este cliente, monto, fecha y referencia.</label>
+          <button type="submit" class="boton boton-principal">Confirmar pago</button>
+        </form>
+        {% endif %}
+        {% if p.estado in ["PENDING", "APPROVED"] %}
+        <form method="POST" action="{{ url_for('admin_gestionar_breb', pago_id=p.id, accion='rechazar' if p.estado == 'PENDING' else 'corregir') }}" class="consulta-pago">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <label>Motivo {% if p.estado == 'APPROVED' %}(corrección contable, no devuelve dinero){% endif %}
+            <input name="motivo" minlength="5" maxlength="250" required>
+          </label>
+          <button type="submit" class="boton boton-secundario">{{ "No confirmar reporte" if p.estado == 'PENDING' else "Corregir registro y recalcular saldo" }}</button>
+        </form>
+        {% endif %}
+        {% if p.respaldo_pendiente %}
+        <form method="POST" action="{{ url_for('admin_gestionar_breb', pago_id=p.id, accion='respaldo') }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <button type="submit" class="pago-revisar">Reintentar respaldo en Drive</button>
+        </form>
+        {% endif %}
+      {% endif %}
+    {% endif %}
     {% if p.respaldo_pendiente and session.get("admin") %}<p class="pago-alerta">Respaldo en Drive pendiente</p>{% endif %}
     {% if request.endpoint == "mis_consumos" and p.transaccion_id %}
       <form method="POST" action="{{ url_for('consultar_pago') }}">

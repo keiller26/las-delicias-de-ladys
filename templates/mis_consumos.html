@@ -132,6 +132,7 @@
         <br>
 
 
+        {% if breb_configurado %}<a href="{{ url_for('pago_breb') }}" class="boton boton-secundario">Informar o consultar transferencia Bre-B</a>{% endif %}
         {% include "_historial_pagos.html" %}
         <form method="POST" action="{{ url_for('consultar_pago') }}" class="consulta-pago">
             <input type="hidden" name="_csrf" value="{{ csrf_token() }}">

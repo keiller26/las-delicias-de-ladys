@@ -1,5 +1,5 @@
 
-from flask import Flask, render_template, request, redirect, url_for, session
+from flask import Flask, render_template, request, redirect, url_for, session, flash
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime
@@ -324,14 +324,50 @@ class PagoIntento(db.Model):
         return self.orden.ambiente
 
 
+class PagoBreb(db.Model):
+    """Reporte o registro administrativo de una transferencia verificada manualmente."""
+    id = db.Column(db.Integer, primary_key=True)
+    usuario_id = db.Column(db.Integer, db.ForeignKey("usuario.id", ondelete="RESTRICT"), nullable=False, index=True)
+    ambiente = db.Column(db.String(8), nullable=False)
+    monto = db.Column(db.Integer, nullable=False)
+    referencia = db.Column(db.String(120), nullable=False)
+    # Exclusividad global de la referencia mientras está aplicada al saldo.
+    # Una corrección conserva el registro original, pero permite reasignarlo.
+    clave_aplicada = db.Column(db.String(120), unique=True)
+    reporte_activo = db.Column(db.Integer, unique=True)
+    estado = db.Column(db.String(24), nullable=False)
+    fecha = db.Column(db.DateTime, nullable=False)
+    actualizado = db.Column(db.DateTime, nullable=False)
+    fecha_transferencia = db.Column(db.Date, nullable=False)
+    verificado_por = db.Column(db.String(100))
+    fecha_confirmacion = db.Column(db.DateTime)
+    motivo = db.Column(db.String(250))
+    corregido_por = db.Column(db.String(100))
+    respaldo_pendiente = db.Column(db.Boolean, nullable=False, default=True)
+    __table_args__ = (
+        db.CheckConstraint("monto > 0", name="ck_breb_monto_positivo"),
+        db.CheckConstraint("estado IN ('PENDING','APPROVED','DECLINED','VOIDED')", name="ck_breb_estado"),
+        db.CheckConstraint("(estado = 'APPROVED' AND clave_aplicada IS NOT NULL) OR (estado <> 'APPROVED' AND clave_aplicada IS NULL)", name="ck_breb_aplicacion"),
+        db.CheckConstraint("(estado = 'PENDING' AND reporte_activo IS NOT NULL) OR (estado <> 'PENDING' AND reporte_activo IS NULL)", name="ck_breb_reporte"),
+    )
+
+    metodo = "BRE-B"
+    es_breb = True
+
+    @property
+    def transaccion_id(self):
+        # Nunca se debe enviar esta referencia al API de Wompi.
+        return None
+
+
 def validar_entorno_bd():
     marca = db.session.get(EntornoBD, 1)
     if marca and marca.ambiente != WOMPI_AMBIENTE:
         raise RuntimeError("Base de datos de otro ambiente. Usa un PostgreSQL separado.")
-    if Pago.query.filter(Pago.ambiente != WOMPI_AMBIENTE).first():
+    if Pago.query.filter(Pago.ambiente != WOMPI_AMBIENTE).first() or PagoBreb.query.filter(PagoBreb.ambiente != WOMPI_AMBIENTE).first():
         raise RuntimeError("Base de datos contiene pagos de otro ambiente.")
     if marca is None:
-        if ES_PRODUCCION and (Usuario.query.first() or Consumo.query.first() or Pago.query.first()):
+        if ES_PRODUCCION and (Usuario.query.first() or Consumo.query.first() or Pago.query.first() or PagoBreb.query.first()):
             raise RuntimeError("Producción requiere una BD nueva o una migración verificada.")
         db.session.add(EntornoBD(id=1, ambiente=WOMPI_AMBIENTE))
         db.session.commit()
@@ -366,13 +402,14 @@ def wompi_config():
 
 
 def nuevos_pagos_habilitados():
-    return wompi_config() is not None and os.environ.get("WOMPI_NEW_PAYMENTS_ENABLED", "0" if ES_PRODUCCION else "1") == "1"
+    return os.environ.get("BREB_ENABLED") != "1" and wompi_config() is not None and os.environ.get("WOMPI_NEW_PAYMENTS_ENABLED", "0" if ES_PRODUCCION else "1") == "1"
 
 
 def pagos_del_cliente(usuario_id):
     principales = Pago.query.filter_by(usuario_id=usuario_id, ambiente=WOMPI_AMBIENTE).all()
     adicionales = PagoIntento.query.join(Pago).filter(Pago.usuario_id == usuario_id, Pago.ambiente == WOMPI_AMBIENTE).all()
-    return sorted(principales + adicionales, key=lambda p: (p.fecha, p.id), reverse=True)
+    breb = PagoBreb.query.filter_by(usuario_id=usuario_id, ambiente=WOMPI_AMBIENTE).all()
+    return sorted(principales + adicionales + breb, key=lambda p: (p.fecha, p.id), reverse=True)
 
 
 def calcular_cuenta(usuario_id, consumos=None, pagos=None):
@@ -489,7 +526,8 @@ def respaldo_estado_pago(pago_id, modelo=Pago):
         return True
     estado_guardado = pago.estado
     db.session.rollback()
-    if not guardar_respaldo_drive("estado_pago_wompi_" + estado_guardado.lower()):
+    prefijo = "estado_pago_breb_" if modelo is PagoBreb else "estado_pago_wompi_"
+    if not guardar_respaldo_drive(prefijo + estado_guardado.lower()):
         return False
     modelo.query.filter_by(id=pago_id, estado=estado_guardado, respaldo_pendiente=True).update(
         {modelo.respaldo_pendiente: False}, synchronize_session=False
@@ -592,7 +630,7 @@ def csrf_token():
 
 @app.context_processor
 def funciones_plantillas():
-    return {"csrf_token": csrf_token, "es_produccion": ES_PRODUCCION}
+    return {"csrf_token": csrf_token, "es_produccion": ES_PRODUCCION, "breb_configurado": breb_config() is not None}
 
 
 @app.before_request
@@ -747,9 +785,193 @@ def wompi_eventos():
 
 
 # ==========================================================
-# RESPALDO AUTOMÁTICO DE FIADOS EN GOOGLE DRIVE
+# PAGOS POR LLAVE BRE-B — CONCILIACION ADMINISTRATIVA
 # ==========================================================
 
+def breb_config():
+    # El ambiente de pruebas nunca muestra una llave bancaria real.
+    if os.environ.get("BREB_ENABLED") != "1":
+        return None
+    if not ES_PRODUCCION:
+        return {"llave": "@SOLO_PRUEBA", "titular": "NEGOCIO DE PRUEBA"}
+    llave = os.environ.get("BREB_LLAVE", "").strip()
+    titular = os.environ.get("BREB_TITULAR", "").strip()
+    if not llave or not titular or len(llave) > 120 or len(titular) > 100:
+        return None
+    if not re.fullmatch(r"[^\s<>\x00-\x1f\x7f]+", llave) or any(c in titular for c in "\r\n"):
+        return None
+    return {"llave": llave, "titular": titular}
+
+
+def wompi_en_proceso(usuario_id):
+    return bool(Pago.query.filter(
+        Pago.usuario_id == usuario_id, Pago.ambiente == WOMPI_AMBIENTE,
+        or_(Pago.estado == "PENDING", (Pago.estado == "CREADO") & (Pago.expiracion > ahora_utc()))
+    ).first() or PagoIntento.query.join(Pago).filter(
+        Pago.usuario_id == usuario_id, Pago.ambiente == WOMPI_AMBIENTE, PagoIntento.estado == "PENDING"
+    ).first())
+
+
+def fecha_colombia():
+    # Colombia usa UTC-5 todo el año.
+    return (datetime.now(timezone.utc) - timedelta(hours=5)).date()
+
+
+def datos_breb():
+    monto = request.form.get("monto", "").strip()
+    referencia = request.form.get("referencia", "").strip().upper()
+    # Normalizar espacios evita duplicar la misma referencia por formato.
+    referencia = re.sub(r"\s+", "", referencia)
+    if not re.fullmatch(r"[0-9]{1,10}", monto) or not 1 <= int(monto) <= 2_000_000_000:
+        raise ValueError("Escribe un monto válido en pesos enteros.")
+    if not re.fullmatch(r"[A-Z0-9._:/-]{3,120}", referencia):
+        raise ValueError("Escribe la referencia del movimiento, tal como aparece en el banco.")
+    try:
+        fecha = datetime.strptime(request.form.get("fecha_transferencia", ""), "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError("Selecciona la fecha de la transferencia.")
+    if fecha > fecha_colombia() or fecha.year < 2025:
+        raise ValueError("La fecha de la transferencia no es válida.")
+    return int(monto), referencia, fecha
+
+
+def guardar_breb(pago):
+    db.session.add(pago)
+    try:
+        db.session.flush()
+        pid = pago.id
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        flash("Ya existe un reporte pendiente o esa referencia ya fue aplicada. Revisa el historial antes de continuar.", "error")
+        return False
+    except SQLAlchemyError:
+        db.session.rollback()
+        flash("No se pudo guardar el registro. Revisa el historial antes de reintentar.", "error")
+        return False
+    try:
+        if not respaldo_estado_pago(pid, PagoBreb):
+            flash("El registro quedó guardado. Respaldo Drive pendiente; la administradora puede reintentarlo.", "error")
+    except Exception as error:
+        db.session.rollback()
+        app.logger.warning("Respaldo Bre-B pendiente: %s", type(error).__name__)
+        flash("El registro quedó guardado. Respaldo Drive pendiente.", "error")
+    return True
+
+
+@app.route("/pagos/breb", methods=["GET", "POST"])
+def pago_breb():
+    usuario = usuario_actual()
+    if not usuario:
+        return redirect(url_for("login"))
+    config = breb_config()
+    if not config:
+        return redirect(url_for("panel"))
+    uid = usuario.id
+    if request.method == "POST":
+        Usuario.query.filter_by(id=uid).with_for_update().one()
+        if PagoBreb.query.filter_by(usuario_id=uid, estado="PENDING", ambiente=WOMPI_AMBIENTE).first():
+            flash("Ya informaste una transferencia. Espera la revisión antes de informar otra.", "error")
+            return redirect(url_for("pago_breb"))
+        try:
+            monto, referencia, fecha = datos_breb()
+        except ValueError as error:
+            flash(str(error), "error")
+            return redirect(url_for("pago_breb"))
+        if PagoBreb.query.filter_by(clave_aplicada=referencia).first():
+            flash("Esa referencia ya está registrada. Consulta a la administradora.", "error")
+            return redirect(url_for("pago_breb"))
+        pago = PagoBreb(usuario_id=uid, ambiente=WOMPI_AMBIENTE, monto=monto,
+                        referencia=referencia, fecha_transferencia=fecha, estado="PENDING",
+                        reporte_activo=uid, fecha=ahora_utc(), actualizado=ahora_utc())
+        if guardar_breb(pago):
+            flash("Reporte recibido. Tu saldo no cambiará hasta verificar la transferencia.", "ok")
+        return redirect(url_for("pago_breb"))
+    pendiente = PagoBreb.query.filter_by(usuario_id=uid, estado="PENDING", ambiente=WOMPI_AMBIENTE).first()
+    return render_template("pago_breb.html", breb=config, cuenta=calcular_cuenta(uid),
+                           pendiente=pendiente, wompi_pendiente=wompi_en_proceso(uid),
+                           hoy=fecha_colombia().isoformat())
+
+
+@app.route("/admin/usuario/<int:usuario_id>/breb", methods=["POST"])
+def admin_registrar_breb(usuario_id):
+    if not admin_requerido():
+        return redirect(url_for("admin_login"))
+    usuario = Usuario.query.filter_by(id=usuario_id).with_for_update().first_or_404()
+    destino = url_for("admin_ver_usuario", usuario_id=usuario_id) + "#breb-gestion"
+    if not breb_config():
+        flash("Bre-B no está configurado para registros nuevos.", "error")
+        return redirect(destino)
+    if request.form.get("verificado") != "1":
+        flash("Confirma primero el ingreso en la cuenta receptora.", "error")
+        return redirect(destino)
+    try:
+        monto, referencia, fecha = datos_breb()
+    except ValueError as error:
+        flash(str(error), "error")
+        return redirect(destino)
+    if PagoBreb.query.filter_by(usuario_id=usuario.id, estado="PENDING", ambiente=WOMPI_AMBIENTE).first():
+        flash("Revisa el reporte pendiente antes de registrar otro pago de este cliente.", "error")
+        return redirect(destino)
+    ahora = ahora_utc()
+    pago = PagoBreb(usuario_id=usuario.id, ambiente=WOMPI_AMBIENTE, monto=monto,
+                    referencia=referencia, clave_aplicada=referencia, fecha_transferencia=fecha,
+                    estado="APPROVED", fecha=ahora, actualizado=ahora, fecha_confirmacion=ahora,
+                    verificado_por=ADMIN_USUARIO[:100])
+    if guardar_breb(pago):
+        flash("Transferencia registrada. El saldo ya fue actualizado.", "ok")
+    return redirect(destino)
+
+
+@app.route("/admin/breb/<int:pago_id>/<accion>", methods=["POST"])
+def admin_gestionar_breb(pago_id, accion):
+    if not admin_requerido():
+        return redirect(url_for("admin_login"))
+    pago = PagoBreb.query.filter_by(id=pago_id, ambiente=WOMPI_AMBIENTE).first_or_404()
+    uid = pago.usuario_id
+    Usuario.query.filter_by(id=uid).with_for_update().one()
+    pago = PagoBreb.query.filter_by(id=pago_id).populate_existing().with_for_update().one()
+    destino = url_for("admin_ver_usuario", usuario_id=uid) + "#breb-gestion"
+    if accion == "respaldo":
+        try:
+            ok = respaldo_estado_pago(pago.id, PagoBreb)
+            flash("Respaldo actualizado." if ok else "Drive no respondió correctamente. El registro sigue guardado.", "ok" if ok else "error")
+        except Exception:
+            db.session.rollback()
+            flash("No se pudo actualizar el respaldo. El registro sigue guardado.", "error")
+        return redirect(destino)
+    if accion == "aprobar" and pago.estado == "PENDING":
+        if request.form.get("verificado") != "1":
+            flash("Verifica el ingreso, monto y referencia en el banco antes de confirmar.", "error")
+            return redirect(destino)
+        pago.estado = "APPROVED"
+        pago.clave_aplicada = pago.referencia
+        pago.verificado_por = ADMIN_USUARIO[:100]
+        pago.fecha_confirmacion = ahora_utc()
+        pago.reporte_activo = None
+    elif (accion == "rechazar" and pago.estado == "PENDING") or (accion == "corregir" and pago.estado == "APPROVED"):
+        motivo = request.form.get("motivo", "").strip()
+        if not 5 <= len(motivo) <= 250:
+            flash("Escribe un motivo de entre 5 y 250 caracteres.", "error")
+            return redirect(destino)
+        pago.estado = "DECLINED" if accion == "rechazar" else "VOIDED"
+        pago.clave_aplicada = None
+        pago.reporte_activo = None
+        pago.motivo = motivo
+        pago.corregido_por = ADMIN_USUARIO[:100]
+    else:
+        flash("El registro ya cambió de estado. No se realizó otra operación.", "error")
+        return redirect(destino)
+    pago.actualizado = ahora_utc()
+    pago.respaldo_pendiente = True
+    if guardar_breb(pago):
+        flash("Registro actualizado. Consulta el saldo y el historial.", "ok")
+    return redirect(destino)
+
+
+# ==========================================================
+# RESPALDO AUTOMÁTICO DE FIADOS EN GOOGLE DRIVE
+# ==========================================================
 def guardar_respaldo_drive(evento):
     """Envía una copia de los saldos, clientes, productos y consumos.
     No incluye contraseñas, hashes ni códigos de acceso.
@@ -805,7 +1027,7 @@ def guardar_respaldo_drive(evento):
                 "pagos": [
                     {
                         "id": pago.id,
-                        "tipo_registro": "intento_adicional" if isinstance(pago, PagoIntento) else "orden",
+                        "tipo_registro": "breb" if isinstance(pago, PagoBreb) else ("intento_adicional" if isinstance(pago, PagoIntento) else "orden"),
                         "referencia": pago.referencia,
                         "transaccion_id": pago.transaccion_id,
                         "monto": pago.monto,
@@ -813,7 +1035,12 @@ def guardar_respaldo_drive(evento):
                         "ambiente": pago.ambiente,
                         "metodo": pago.metodo,
                         "fecha_utc": pago.fecha.isoformat() + "Z",
-                        "actualizado_utc": pago.actualizado.isoformat() + "Z"
+                        "actualizado_utc": pago.actualizado.isoformat() + "Z",
+                        **({"fecha_transferencia": pago.fecha_transferencia.isoformat(),
+                            "verificado_por": pago.verificado_por,
+                            "fecha_confirmacion_utc": pago.fecha_confirmacion.isoformat() + "Z" if pago.fecha_confirmacion else None,
+                            "motivo": pago.motivo, "corregido_por": pago.corregido_por}
+                           if isinstance(pago, PagoBreb) else {})
                     }
                     for pago in pagos
                 ]
@@ -825,7 +1052,7 @@ def guardar_respaldo_drive(evento):
         ]
 
         respaldo = {
-            "version": 3,
+            "version": 4,
             "tipo": "respaldo_fiados_produccion" if ES_PRODUCCION else "respaldo_fiados_sandbox",
             "ambiente_pagos": WOMPI_AMBIENTE,
             "evento": evento,
@@ -1328,7 +1555,8 @@ def panel():
         deuda_total=deuda_total,
         cuenta=cuenta,
         pagos=pagos,
-        wompi_disponible=nuevos_pagos_habilitados()
+        wompi_disponible=nuevos_pagos_habilitados(),
+        breb_pendiente=any(isinstance(p, PagoBreb) and p.estado == "PENDING" for p in pagos)
     )
 
 
@@ -1693,7 +1921,8 @@ def admin_panel():
         cuentas=cuentas,
         total_cobrado=total_cobrado,
         total_pendiente=total_pendiente,
-        total_credito=total_credito
+        total_credito=total_credito,
+        breb_pendientes={p.usuario_id for p in PagoBreb.query.filter_by(estado="PENDING", ambiente=WOMPI_AMBIENTE).all()}
     )
 
 
@@ -1768,6 +1997,8 @@ def admin_ver_usuario(usuario_id):
 
         "admin_cliente.html",
 
+        hoy=fecha_colombia().isoformat(),
+        breb_pendiente=any(isinstance(p, PagoBreb) and p.estado == "PENDING" for p in pagos),
         usuario=usuario,
 
         consumos=consumos,
@@ -1808,7 +2039,8 @@ def admin_eliminar_consumo(consumo_id):
     # ------------------------------------------------------
 
     if consumo:
-        if Pago.query.filter_by(usuario_id=consumo.usuario_id).first():
+        Usuario.query.filter_by(id=consumo.usuario_id).with_for_update().one()
+        if Pago.query.filter_by(usuario_id=consumo.usuario_id).first() or PagoBreb.query.filter_by(usuario_id=consumo.usuario_id).first():
             return ("No se puede eliminar un consumo de un cliente con historial de órdenes de pago. "
                     "Conserva el historial y revisa cualquier ajuste con la administradora.", 409)
 
@@ -1858,7 +2090,8 @@ def admin_eliminar_usuario(usuario_id):
     # ------------------------------------------------------
 
     if usuario:
-        if Pago.query.filter_by(usuario_id=usuario.id).first():
+        Usuario.query.filter_by(id=usuario.id).with_for_update().one()
+        if Pago.query.filter_by(usuario_id=usuario.id).first() or PagoBreb.query.filter_by(usuario_id=usuario.id).first():
             return ("No se puede eliminar un cliente con historial de pagos. "
                     "Conserva los registros para conciliación.", 409)
 

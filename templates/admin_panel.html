@@ -193,6 +193,9 @@
                     </p>
                     <p><strong>Deuda: ${{ "{:,}".format(cuentas[usuario.id].deuda_total).replace(",", ".") }}</strong></p>
                     <p>Pagado: ${{ "{:,}".format(cuentas[usuario.id].total_pagos).replace(",", ".") }}</p>
+                    {% if usuario.id in breb_pendientes %}
+                    <p class="pago-alerta"><strong>Bre-B: transferencia por verificar</strong></p>
+                    {% endif %}
 
                 </div>
 

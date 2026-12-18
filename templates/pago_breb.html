@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pagar por llave Bre-B</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <main class="contenedor">
+    <div class="logo">🥟</div>
+    <h1>Pagar por llave Bre-B</h1>
+    {% if not es_produccion %}<p class="pago-alerta">PRUEBA: no envíes dinero real. La llave es ficticia.</p>{% endif %}
+    {% include "_mensajes_breb.html" %}
+    <div class="deuda">
+      <p>Deuda actual</p>
+      <h2>${{ "{:,}".format(cuenta.deuda_total).replace(",", ".") }}</h2>
+    </div>
+    {% if pendiente %}
+      <div class="pago-registro">
+        <strong>Transferencia informada: ${{ "{:,}".format(pendiente.monto).replace(",", ".") }}</strong>
+        <p class="pago-subtexto">Pendiente de revisión. No vuelvas a pagar por ahora.</p>
+      </div>
+    {% else %}
+      {% if wompi_pendiente %}
+      <div class="pago-registro pago-alerta">Tienes un pago de Wompi por verificar. No hagas otra transferencia hasta revisar su estado. Si ya transferiste por Bre-B, puedes informar ese movimiento aquí.</div>
+      {% elif cuenta.deuda_total > 0 %}
+      <p>Abre Bre-B en tu aplicación bancaria, pega la llave y verifica el nombre del destinatario antes de enviar el monto completo o un abono.</p>
+      <div class="consulta-pago pago-registro">
+        <label for="llave-breb">Llave del negocio</label>
+        <input id="llave-breb" type="text" value="{{ breb.llave }}" readonly>
+        <button type="button" class="boton boton-principal" id="copiar-breb">Copiar llave</button>
+        <p role="status" id="estado-copia" class="pago-subtexto"></p>
+        <p>Titular: <strong>{{ breb.titular }}</strong></p>
+      </div>
+      {% else %}
+      <p>No tienes deuda pendiente. Si hiciste una transferencia antes de que se actualizara el saldo, infórmala aquí.</p>
+      {% endif %}
+      <form method="POST" action="{{ url_for('pago_breb') }}" class="consulta-pago">
+        <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <h2>Informar pago realizado</h2>
+        <label for="monto">Monto que transferiste (COP)</label>
+        <input type="number" id="monto" name="monto" min="1" max="2000000000" step="1" inputmode="numeric" placeholder="{{ cuenta.deuda_total }}" required>
+        <label for="referencia">Referencia de la transferencia</label>
+        <input type="text" id="referencia" name="referencia" maxlength="120" required placeholder="ID o número del movimiento">
+        <label for="fecha_transferencia">Fecha del movimiento</label>
+        <input type="date" id="fecha_transferencia" name="fecha_transferencia" max="{{ hoy }}" value="{{ hoy }}" required>
+        <p class="pago-subtexto">La administradora confirmará el ingreso en su cuenta. Enviar este reporte no descuenta el saldo automáticamente.</p>
+        <button type="submit" class="boton boton-principal">Informar transferencia</button>
+      </form>
+    {% endif %}
+    <a href="{{ url_for('mis_consumos') }}#mis-pagos" class="boton boton-secundario">Ver mis pagos</a>
+    <a href="{{ url_for('panel') }}" class="volver">Volver al panel</a>
+  </main>
+  <script>
+    const boton = document.getElementById("copiar-breb");
+    if (boton) {
+      boton.addEventListener("click", async () => {
+        const llave = document.getElementById("llave-breb");
+        const estado = document.getElementById("estado-copia");
+        try {
+          await navigator.clipboard.writeText(llave.value);
+          estado.textContent = "Llave copiada.";
+        } catch {
+          llave.focus();
+          llave.select();
+          estado.textContent = "Selecciona y copia la llave manualmente.";
+        }
+      });
+    }
+  </script>
+</body>
+</html>

@@ -54,7 +54,12 @@
         </div>
 
         <div class="botones">
-            {% if deuda_total > 0 and wompi_disponible %}
+            {% if breb_configurado %}
+            {% if breb_pendiente or deuda_total > 0 %}
+            <a href="{{ url_for('pago_breb') }}" class="boton boton-principal">{{ "Ver transferencia pendiente" if breb_pendiente else "Pagar por llave Bre-B" }}</a>
+            {% if breb_pendiente %}<p class="pago-subtexto">Esperando confirmación de la administradora.</p>{% endif %}
+            {% endif %}
+            {% elif deuda_total > 0 and wompi_disponible %}
             <form method="POST" action="{{ url_for('iniciar_pago') }}" class="pago-form">
                 <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
                 <button type="submit" class="boton boton-nequi">💳 Pagar mi deuda</button>

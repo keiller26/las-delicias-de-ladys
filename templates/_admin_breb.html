@@ -1,0 +1,24 @@
+<div id="breb-gestion">
+{% include "_mensajes_breb.html" %}
+{% if breb_configurado and not breb_pendiente %}
+<section class="historial-pagos">
+  <h2>Registrar transferencia Bre-B</h2>
+  {% if not es_produccion %}<p class="pago-alerta">Modo de prueba: no registra dinero real.</p>{% endif %}
+  <p class="pago-subtexto">Para un pago que el cliente aún no informó. Registra únicamente el dinero que ves recibido en la cuenta bancaria.</p>
+  <form method="POST" action="{{ url_for('admin_registrar_breb', usuario_id=usuario.id) }}" class="consulta-pago">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <label>Monto recibido (COP)
+      <input name="monto" type="number" min="1" max="2000000000" step="1" inputmode="numeric" required>
+    </label>
+    <label>Referencia bancaria
+      <input name="referencia" maxlength="120" required>
+    </label>
+    <label>Fecha de transferencia
+      <input name="fecha_transferencia" type="date" max="{{ hoy }}" value="{{ hoy }}" required>
+    </label>
+    <label><input style="width:auto" type="checkbox" name="verificado" value="1" required> Verifiqué el ingreso real, el cliente, la fecha, el monto y la referencia en la cuenta receptora.</label>
+    <button type="submit" class="boton boton-principal">Registrar pago confirmado</button>
+  </form>
+</section>
+{% endif %}
+</div>

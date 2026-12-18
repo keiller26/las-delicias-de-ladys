@@ -1,0 +1,3 @@
+{% for categoria, mensaje in get_flashed_messages(with_categories=true) %}
+<div role="status" class="pago-registro {% if categoria == 'error' %}pago-alerta{% else %}pago-credito{% endif %}">{{ mensaje }}</div>
+{% endfor %}
