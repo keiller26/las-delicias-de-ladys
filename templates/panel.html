@@ -43,11 +43,30 @@
 
             <p>💰 Deuda actual</p>
 
-            <h2>$0</h2>
+            <h2>${{ "{:,}".format(deuda_total).replace(",", ".") }}</h2>
+            {% if cuenta.credito > 0 %}
+                <p class="pago-credito">Saldo a favor: ${{ "{:,}".format(cuenta.credito).replace(",", ".") }}</p>
+            {% endif %}
+            {% if cuenta.total_pagos > 0 %}
+                <p class="pago-subtexto">Pagos confirmados: ${{ "{:,}".format(cuenta.total_pagos).replace(",", ".") }}</p>
+            {% endif %}
 
         </div>
 
         <div class="botones">
+            {% if deuda_total > 0 and wompi_disponible %}
+            <form method="POST" action="{{ url_for('iniciar_pago') }}" class="pago-form">
+                <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+                <button type="submit" class="boton boton-nequi">💳 Pagar mi deuda</button>
+                <p class="pago-subtexto">Wompi · Modo de prueba, sin dinero real</p>
+            </form>
+            {% elif deuda_total > 0 %}
+            <p class="pago-subtexto">El pago en línea aún no está configurado.</p>
+            {% endif %}
+            {% if pagos %}
+            <a href="{{ url_for('mis_consumos') }}#mis-pagos" class="boton boton-secundario">Consultar mis pagos</a>
+            {% endif %}
+
 
           <a href="/consumo" class="boton boton-principal">
     🥟 Registrar consumo

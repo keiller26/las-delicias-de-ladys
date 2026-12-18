@@ -24,6 +24,7 @@
         </p>
 
         <form method="POST" class="formulario">
+                    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
 
             <input
                 type="text"

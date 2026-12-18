@@ -16,10 +16,14 @@ import os
 
 app = Flask(__name__)
 
-app.secret_key = os.environ.get(
-    "SECRET_KEY",
-    "clave-local-las-delicias-de-ladys"
-)
+def variable_obligatoria(nombre):
+    valor = os.environ.get(nombre)
+    if not valor:
+        raise RuntimeError(f"Falta configurar la variable de entorno {nombre}")
+    return valor
+
+
+app.secret_key = variable_obligatoria("SECRET_KEY")
 
 
 # ==========================================================
@@ -71,24 +75,33 @@ if DATABASE_URL.startswith("postgres://"):
 app.config["SQLALCHEMY_DATABASE_URI"] = DATABASE_URL
 
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+if os.environ.get("WOMPI_RETURN_URL", "").startswith("https://"):
+    app.config["SESSION_COOKIE_SECURE"] = True
 
 
 db = SQLAlchemy(app)
+
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+
+@event.listens_for(Engine, "connect")
+def activar_integridad_sqlite(conexion, _registro):
+    if isinstance(conexion, sqlite3.Connection):
+        cursor = conexion.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
 
 
 # ==========================================================
 # CONFIGURACIÓN DEL ADMINISTRADOR
 # ==========================================================
 
-ADMIN_USUARIO = os.environ.get(
-    "ADMIN_USUARIO",
-    "Ladys"
-)
+ADMIN_USUARIO = variable_obligatoria("ADMIN_USUARIO")
 
-ADMIN_PASSWORD = os.environ.get(
-    "ADMIN_PASSWORD",
-    "3847"
-)
+ADMIN_PASSWORD = variable_obligatoria("ADMIN_PASSWORD")
 
 
 # ==========================================================
@@ -231,6 +244,542 @@ class DetalleConsumo(db.Model):
 
 
 # ==========================================================
+# PAGOS WOMPI — EXCLUSIVAMENTE SANDBOX
+# ==========================================================
+import hashlib
+import hmac
+import json
+import re
+import secrets
+from datetime import timezone, timedelta
+from urllib.parse import urlencode, quote
+from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+WOMPI_API = "https://sandbox.wompi.co/v1"
+WOMPI_CHECKOUT = "https://checkout.wompi.co/p/"
+WOMPI_AMBIENTE = "test"
+
+class Pago(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    usuario_id = db.Column(db.Integer, db.ForeignKey("usuario.id", ondelete="RESTRICT"), nullable=False, index=True)
+    referencia = db.Column(db.String(100), unique=True, nullable=False)
+    transaccion_id = db.Column(db.String(120), unique=True, nullable=True)
+    # Una sola orden abierta por cliente. NULL permite conservar órdenes finalizadas.
+    orden_activa = db.Column(db.Integer, unique=True, nullable=True)
+    monto = db.Column(db.Integer, nullable=False)
+    estado = db.Column(db.String(24), nullable=False, default="CREADO")
+    ambiente = db.Column(db.String(8), nullable=False, default=WOMPI_AMBIENTE)
+    metodo = db.Column(db.String(32), nullable=True)
+    fecha = db.Column(db.DateTime, nullable=False)
+    expiracion = db.Column(db.DateTime, nullable=False)
+    actualizado = db.Column(db.DateTime, nullable=False)
+    respaldo_pendiente = db.Column(db.Boolean, nullable=False, default=False)
+    usuario = db.relationship("Usuario", backref=db.backref("pagos", lazy=True))
+    __table_args__ = (db.CheckConstraint("monto > 0", name="ck_pago_monto_positivo"),)
+
+
+def ahora_utc():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def wompi_config():
+    public = os.environ.get("WOMPI_PUBLIC_KEY", "").strip()
+    private = os.environ.get("WOMPI_PRIVATE_KEY", "").strip()
+    events = os.environ.get("WOMPI_EVENTS_SECRET", "").strip()
+    integrity = os.environ.get("WOMPI_INTEGRITY_SECRET", "").strip()
+    # Debe habilitarse conscientemente sólo en una base de datos de prueba.
+    if os.environ.get("WOMPI_SANDBOX_ENABLED") != "1":
+        return None
+    # Bloqueo explícito: esta versión jamás procesa dinero real.
+    if not (public.startswith("pub_test_") and private.startswith("prv_test_")
+            and events.startswith("test_events_") and integrity.startswith("test_integrity_")):
+        return None
+    return {"public": public, "private": private, "events": events, "integrity": integrity}
+
+
+def pagos_del_cliente(usuario_id):
+    return Pago.query.filter_by(usuario_id=usuario_id, ambiente=WOMPI_AMBIENTE).order_by(Pago.id.desc()).all()
+
+
+def calcular_cuenta(usuario_id, consumos=None, pagos=None):
+    if consumos is None:
+        consumos = Consumo.query.filter_by(usuario_id=usuario_id).all()
+    if pagos is None:
+        pagos = pagos_del_cliente(usuario_id)
+    total_consumos = sum(c.total for c in consumos)
+    total_pagos = sum(p.monto for p in pagos if p.estado == "APPROVED")
+    saldo_neto = total_consumos - total_pagos
+    return {
+        "total_consumos": total_consumos,
+        "total_pagos": total_pagos,
+        "deuda_total": max(0, saldo_neto),
+        "credito": max(0, -saldo_neto),
+    }
+
+
+def referencia_pago():
+    return "LADYS-TEST-" + secrets.token_hex(16).upper()
+
+
+def fecha_expiracion_wompi(pago):
+    return pago.expiracion.replace(tzinfo=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def firma_pago(pago, secreto):
+    valores = f"{pago.referencia}{pago.monto * 100}COP{fecha_expiracion_wompi(pago)}{secreto}"
+    return hashlib.sha256(valores.encode("utf-8")).hexdigest()
+
+
+def checkout_url(pago, config):
+    parametros = {
+        "public-key": config["public"],
+        "currency": "COP",
+        "amount-in-cents": pago.monto * 100,
+        "reference": pago.referencia,
+        "signature:integrity": firma_pago(
+            pago, config["integrity"]
+        ),
+        "expiration-time": fecha_expiracion_wompi(pago),
+    }
+
+    retorno = os.environ.get("WOMPI_RETURN_URL", "").strip()
+
+    if retorno:
+        if not retorno.startswith("https://"):
+            raise ValueError("URL de retorno inválida")
+
+        parametros["redirect-url"] = retorno
+
+    return WOMPI_CHECKOUT + "?" + urlencode(parametros)
+
+def verificar_firma_evento(evento, secreto):
+    # Wompi define las propiedades firmadas para cada evento; no se asume
+    # que la referencia, moneda y otros campos estén incluidos en la firma.
+    try:
+        sig = evento["signature"]
+        propiedades = sig["properties"]
+        timestamp = evento["timestamp"]
+        if (not isinstance(propiedades, list) or not propiedades or len(propiedades) > 60
+                or "transaction.id" not in propiedades or type(timestamp) is not int):
+            return False
+        checksum = sig["checksum"]
+        if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", checksum):
+            return False
+        partes = []
+        for ruta in propiedades:
+            if not isinstance(ruta, str) or len(ruta) > 200:
+                return False
+            valor = evento["data"]
+            for segmento in ruta.split("."):
+                valor = valor[segmento]
+            if isinstance(valor, bool):
+                partes.append("true" if valor else "false")
+            elif isinstance(valor, (str, int, float)):
+                partes.append(str(valor))
+            # Una propiedad inesperada no se acepta silenciosamente.
+            else:
+                return False
+        partes.extend((str(timestamp), secreto))
+        esperado = hashlib.sha256("".join(partes).encode("utf-8")).hexdigest()
+        return hmac.compare_digest(esperado, checksum.lower())
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False
+
+
+def consultar_wompi(transaccion_id, config):
+    # Identificador no confiable: sólo se usa para realizar una consulta al
+    # API fijo de SANDBOX. La llave privada nunca sale de este servidor.
+    if not isinstance(transaccion_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", transaccion_id):
+        raise ValueError("Identificador inválido")
+    solicitud = Request(
+        WOMPI_API + "/transactions/" + quote(transaccion_id, safe=""),
+        headers={"Authorization": "Bearer " + config["private"], "Accept": "application/json"},
+        method="GET",
+    )
+    class NoRedireccion(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    # Nunca reenvía la credencial privada a una URL de redirección.
+    with build_opener(NoRedireccion()).open(solicitud, timeout=10) as respuesta:
+        cuerpo = json.loads(respuesta.read(512 * 1024).decode("utf-8"))
+    datos = cuerpo.get("data")
+    if not isinstance(datos, dict) or datos.get("id") != transaccion_id:
+        raise ValueError("Respuesta inválida del API de Wompi")
+    return datos
+
+
+def respaldo_estado_pago(pago_id):
+    # El pago ya fue confirmado en la BD; un fallo de Drive no lo revierte.
+    pago = db.session.get(Pago, pago_id)
+    if not pago or not pago.respaldo_pendiente:
+        return True
+    estado_guardado = pago.estado
+    db.session.rollback()
+    if not guardar_respaldo_drive("estado_pago_wompi_" + estado_guardado.lower()):
+        return False
+    # No se marca como respaldada una transición más reciente/concurrente.
+    Pago.query.filter_by(id=pago_id, estado=estado_guardado, respaldo_pendiente=True).update(
+        {Pago.respaldo_pendiente: False}, synchronize_session=False
+    )
+    db.session.commit()
+    return True
+
+
+def conciliar_transaccion(datos, usuario_id=None, _reintento=0):
+    """Concilia exclusivamente datos obtenidos desde el API de Wompi.
+    El saldo se deriva del registro de Pago, no de una resta acumulativa.
+    Repetir una notificación no duplica el abono.
+    """
+    ref = datos.get("reference")
+    txid = datos.get("id")
+    estado = datos.get("status")
+    centavos = datos.get("amount_in_cents")
+    moneda = datos.get("currency")
+    metodo = datos.get("payment_method_type")
+    if (not isinstance(ref, str) or not isinstance(txid, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", txid)
+            or type(centavos) is not int or moneda != "COP"
+            or estado not in {"PENDING", "APPROVED", "DECLINED", "ERROR", "VOIDED"}):
+        return None, "INVALIDA"
+    pago = Pago.query.filter_by(referencia=ref, ambiente=WOMPI_AMBIENTE).first()
+    if not pago or (usuario_id is not None and pago.usuario_id != usuario_id):
+        return None, "AJENA"
+    if centavos != pago.monto * 100 or centavos <= 0:
+        return None, "INVALIDA"
+    if pago.transaccion_id and pago.transaccion_id != txid:
+        # Si el proveedor llegara a generar dos transacciones para la misma
+        # referencia, no se aplica un segundo abono sin revisión.
+        app.logger.warning("Wompi: conflicto de transacción para referencia %s", ref)
+        return None, "CONFLICTO"
+
+    anterior = pago.estado
+    id_pago = pago.id
+    # Nunca se deshace una aprobación por una respuesta PENDING antigua.
+    permitidos = {
+        "CREADO": {"PENDING", "APPROVED", "DECLINED", "ERROR", "VOIDED"},
+        "EXPIRADO": {"PENDING", "APPROVED", "DECLINED", "ERROR", "VOIDED"},
+        "PENDING": {"APPROVED", "DECLINED", "ERROR", "VOIDED"},
+        "DECLINED": {"APPROVED", "VOIDED"},
+        "ERROR": {"APPROVED", "VOIDED"},
+        "APPROVED": {"VOIDED"},
+        "VOIDED": set(),
+    }
+
+    if estado != anterior and estado in permitidos.get(anterior, set()):
+        valores = {
+            Pago.transaccion_id: txid,
+            Pago.estado: estado,
+            Pago.metodo: str(metodo or "")[:32],
+            Pago.actualizado: ahora_utc(),
+            Pago.respaldo_pendiente: True,
+        }
+        if estado != "PENDING":
+            valores[Pago.orden_activa] = None
+        # Compare-and-swap + unicidad en BD impiden que retornos/eventos
+        # simultáneos creen dos abonos o reemplacen otra transacción.
+        try:
+            actualizado = Pago.query.filter(
+                Pago.id == id_pago,
+                Pago.estado == anterior,
+                or_(Pago.transaccion_id.is_(None), Pago.transaccion_id == txid),
+            ).update(valores, synchronize_session=False)
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            return None, "CONFLICTO"
+        if not actualizado:
+            db.session.expire_all()
+            actual = db.session.get(Pago, id_pago)
+            if not actual or actual.transaccion_id not in (None, txid):
+                return None, "CONFLICTO"
+            # Si PENDING llegó antes que APPROVED en otra petición, vuelve
+            # a evaluar la transición contra el estado recién confirmado.
+            if estado != actual.estado and estado in permitidos.get(actual.estado, set()):
+                if _reintento >= 3:
+                    return None, "CONFLICTO"
+                db.session.rollback()
+                return conciliar_transaccion(datos, usuario_id, _reintento + 1)
+            # Otra petición ya aplicó este evento o un estado más avanzado.
+    else:
+        db.session.rollback()
+
+    try:
+        respaldo_estado_pago(id_pago)
+    except Exception as error:
+        db.session.rollback()
+        app.logger.warning("Respaldo de pago pendiente: %s", type(error).__name__)
+    pago = db.session.get(Pago, id_pago)
+    return pago, "OK"
+
+
+def csrf_token():
+    if not session.get("_csrf"):
+        session["_csrf"] = secrets.token_urlsafe(32)
+    return session["_csrf"]
+
+
+@app.context_processor
+def funciones_plantillas():
+    return {"csrf_token": csrf_token}
+
+
+@app.before_request
+def validar_csrf():
+    # El webhook usa un secreto propio y comprobación por API, no una sesión.
+    if request.method == "POST" and request.endpoint != "wompi_eventos":
+        recibido = request.form.get("_csrf", "")
+        esperado = session.get("_csrf", "")
+        if not esperado or not hmac.compare_digest(recibido.encode("utf-8"), esperado.encode("utf-8")):
+            return "La sesión o el formulario expiró. Regresa a la página y actualízala.", 400
+
+
+@app.route("/pagos/iniciar", methods=["POST"])
+def iniciar_pago():
+    usuario = usuario_actual()
+    if not usuario:
+        return redirect(url_for("login"))
+    config = wompi_config()
+    if not config:
+        return render_template("pago_resultado.html", mensaje="Pagos de prueba aún no configurados. Contacta a la administradora.", pago=None), 503
+
+    # Conserva una orden activa por cliente. Si ya se inició una transacción,
+    # no se crea otra hasta conocer su resultado final.
+    activa = Pago.query.filter_by(orden_activa=usuario.id).first()
+    if activa:
+        if activa.estado == "PENDING" or activa.transaccion_id:
+            return render_template("pago_resultado.html", mensaje="Existe un pago en proceso. Consulta su estado antes de pagar otra vez.", pago=activa)
+        if activa.expiracion > ahora_utc():
+            try:
+                return redirect(checkout_url(activa, config))
+            except ValueError:
+                return render_template("pago_resultado.html", mensaje="URL de retorno no configurada correctamente.", pago=activa), 503
+        # La orden vencida no se puede usar para iniciar un nuevo pago.
+        # Se conserva: una confirmación tardía se contabiliza una sola vez.
+        Pago.query.filter_by(id=activa.id, estado="CREADO", transaccion_id=None).update(
+            {Pago.estado: "EXPIRADO", Pago.orden_activa: None, Pago.actualizado: ahora_utc()},
+            synchronize_session=False,
+        )
+        db.session.commit()
+
+    cuenta = calcular_cuenta(usuario.id)
+    monto = cuenta["deuda_total"]
+    if monto <= 0:
+        return render_template("pago_resultado.html", mensaje="No tienes saldo pendiente.", pago=None)
+    fecha = ahora_utc()
+    orden = Pago(usuario_id=usuario.id, referencia=referencia_pago(), orden_activa=usuario.id,
+                 monto=monto, estado="CREADO", ambiente=WOMPI_AMBIENTE, fecha=fecha,
+                 actualizado=fecha, expiracion=fecha + timedelta(minutes=15))
+    try:
+        db.session.add(orden)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return render_template("pago_resultado.html", mensaje="Ya hay una orden de pago en proceso. Vuelve al panel.", pago=None), 409
+    try:
+        destino = checkout_url(orden, config)
+    except ValueError:
+        return render_template("pago_resultado.html", mensaje="No se pudo preparar el pago. Contacta a la administradora.", pago=orden), 503
+    return redirect(destino)
+
+
+@app.route("/pagos/retorno")
+def retorno_pago():
+    usuario = usuario_actual()
+    if not usuario:
+        return redirect(url_for("login"))
+    return consultar_pago_cliente(usuario.id, request.args.get("id", "").strip())
+
+
+@app.route("/pagos/consultar", methods=["POST"])
+def consultar_pago():
+    usuario = usuario_actual()
+    if not usuario:
+        return redirect(url_for("login"))
+    return consultar_pago_cliente(usuario.id, request.form.get("transaccion_id", "").strip())
+
+
+def consultar_pago_cliente(usuario_id, txid):
+    config = wompi_config()
+    if not config or not txid:
+        return render_template("pago_resultado.html", mensaje="No hay ID de transacción para consultar. El pago se confirmará por el servicio de Wompi.", pago=None)
+    try:
+        datos = consultar_wompi(txid, config)
+        # El ID del navegador no demuestra un pago: la consulta autenticada sí.
+        pago, resultado = conciliar_transaccion(datos, usuario_id=usuario_id)
+    except Exception as error:
+        db.session.rollback()
+        app.logger.warning("No se pudo consultar Wompi: %s", type(error).__name__)
+        return render_template("pago_resultado.html", mensaje="No se pudo verificar el pago todavía. No pagues otra vez hasta consultar su estado.", pago=None)
+    if resultado != "OK":
+        return render_template("pago_resultado.html", mensaje="No encontramos un pago válido para tu cuenta con ese identificador.", pago=None), 400
+    mensajes = {
+        "APPROVED": "Pago de prueba confirmado. El saldo ya está actualizado.",
+        "PENDING": "Pago en proceso. Espera la confirmación y no pagues otra vez.",
+        "DECLINED": "Pago rechazado. No se descontó ningún saldo.",
+        "ERROR": "Pago no completado. No se descontó ningún saldo.",
+        "VOIDED": "Pago anulado. El saldo refleja la anulación.",
+    }
+    return render_template("pago_resultado.html", mensaje=mensajes.get(pago.estado, "Consulta el estado del pago."), pago=pago)
+
+
+@app.route("/pagos/wompi/eventos", methods=["POST"])
+def wompi_eventos():
+    config = wompi_config()
+    if not config:
+        return {"ok": False}, 503
+    if request.content_length is not None and request.content_length > 256 * 1024:
+        return {"ok": False}, 413
+    evento = request.get_json(silent=True)
+    if not isinstance(evento, dict) or evento.get("environment") != WOMPI_AMBIENTE:
+        return {"ok": False}, 400
+    if evento.get("event") != "transaction.updated":
+        return {"ok": True}, 200
+    if not verificar_firma_evento(evento, config["events"]):
+        return {"ok": False}, 401
+    try:
+        txid = evento["data"]["transaction"]["id"]
+        datos = consultar_wompi(txid, config)
+        pago, resultado = conciliar_transaccion(datos)
+        if resultado == "AJENA":
+            # Otras ventas del comercio no pertenecen a esta aplicación.
+            return {"ok": True}, 200
+        if resultado != "OK":
+            app.logger.warning("Evento Wompi no conciliado: %s", resultado)
+            return {"ok": False}, 409
+        # Si Drive falló, el registro aprobado quedó seguro en la BD;
+        # el reintento del evento puede volver a ejecutar sólo el respaldo.
+        return ({"ok": False, "respaldo": "pendiente"}, 503) if pago.respaldo_pendiente else ({"ok": True}, 200)
+    except Exception as error:
+        db.session.rollback()
+        app.logger.warning("Evento Wompi pendiente: %s", type(error).__name__)
+        return {"ok": False}, 503
+
+
+# ==========================================================
+# RESPALDO AUTOMÁTICO DE FIADOS EN GOOGLE DRIVE
+# ==========================================================
+
+def guardar_respaldo_drive(evento):
+    """Envía una copia de los saldos, clientes, productos y consumos.
+    No incluye contraseñas, hashes ni códigos de acceso.
+    Un error en Drive no deshace una operación ya guardada en la BD.
+    """
+    import json
+    from datetime import timezone
+    from urllib.request import Request, urlopen
+
+    url = os.environ.get("BACKUP_URL", "").strip()
+    token = os.environ.get("BACKUP_TOKEN", "").strip()
+
+    if not url or not token:
+        app.logger.warning("Respaldo Drive no configurado (%s).", evento)
+        return False
+
+    if not url.startswith("https://script.google.com/macros/s/") or not url.endswith("/exec"):
+        app.logger.warning("BACKUP_URL no es una URL de Apps Script válida.")
+        return False
+
+    try:
+        clientes = []
+        for usuario in Usuario.query.order_by(Usuario.id).all():
+            consumos = []
+            for consumo_item in sorted(usuario.consumos, key=lambda c: c.id):
+                detalles = [
+                    {
+                        "id": d.id,
+                        "producto_id": d.producto_id,
+                        "cantidad": d.cantidad,
+                        "subtotal": d.subtotal
+                    }
+                    for d in sorted(consumo_item.detalles, key=lambda d: d.id)
+                ]
+                consumos.append({
+                    "id": consumo_item.id,
+                    "fecha": consumo_item.fecha.isoformat() if consumo_item.fecha else None,
+                    "total": consumo_item.total,
+                    "detalles": detalles
+                })
+
+            pagos = pagos_del_cliente(usuario.id)
+            cuenta = calcular_cuenta(usuario.id, usuario.consumos, pagos)
+            clientes.append({
+                "id": usuario.id,
+                "nombre": usuario.nombre,
+                "telefono": usuario.telefono,
+                "saldo": cuenta["deuda_total"],
+                "credito": cuenta["credito"],
+                "total_consumos": cuenta["total_consumos"],
+                "total_pagos": cuenta["total_pagos"],
+                "consumos": consumos,
+                "pagos": [
+                    {
+                        "id": pago.id,
+                        "referencia": pago.referencia,
+                        "transaccion_id": pago.transaccion_id,
+                        "monto": pago.monto,
+                        "estado": pago.estado,
+                        "ambiente": pago.ambiente,
+                        "metodo": pago.metodo,
+                        "fecha_utc": pago.fecha.isoformat() + "Z",
+                        "actualizado_utc": pago.actualizado.isoformat() + "Z"
+                    }
+                    for pago in pagos
+                ]
+            })
+
+        productos = [
+            {"id": p.id, "nombre": p.nombre, "precio": p.precio}
+            for p in Producto.query.order_by(Producto.id).all()
+        ]
+
+        respaldo = {
+            "version": 2,
+            "tipo": "respaldo_fiados_sandbox",
+            "ambiente_pagos": "test",
+            "evento": evento,
+            "fecha_utc": datetime.now(timezone.utc).isoformat(),
+            "cantidad_clientes": len(clientes),
+            "saldo_total": sum(c["saldo"] for c in clientes),
+            "total_pagos": sum(c["total_pagos"] for c in clientes),
+            "total_creditos": sum(c["credito"] for c in clientes),
+            "clientes": clientes,
+            "productos": productos
+        }
+
+        contenido = json.dumps(
+            {"token": token, "respaldo": respaldo},
+            ensure_ascii=False
+        ).encode("utf-8")
+
+        solicitud = Request(
+            url,
+            data=contenido,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST"
+        )
+
+        with urlopen(solicitud, timeout=10) as respuesta:
+            resultado = json.loads(respuesta.read().decode("utf-8"))
+
+        if resultado.get("ok") is not True:
+            app.logger.warning("Drive rechazó el respaldo (%s).", evento)
+            return False
+
+        app.logger.info("Respaldo Drive guardado (%s).", evento)
+        return True
+
+    except Exception as error:
+        app.logger.warning(
+            "Respaldo Drive falló (%s): %s",
+            evento, type(error).__name__
+        )
+        return False
+
+
+# ==========================================================
 # GENERAR CÓDIGO ÚNICO DEL CLIENTE
 # ==========================================================
 
@@ -309,7 +858,13 @@ def reparar_base_datos():
     # Ruta de la base de datos local
     # ------------------------------------------------------
     
-    db_path = sqlite_path
+    from sqlalchemy.engine import make_url
+    archivo = make_url(DATABASE_URL).database
+    if not archivo or archivo == ":memory:":
+        return
+    db_path = Path(archivo)
+    if not db_path.is_absolute():
+        db_path = instance_path / db_path
 
     if not db_path.exists():
 
@@ -492,6 +1047,7 @@ def registro():
         )
 
         db.session.commit()
+        guardar_respaldo_drive("registro_cliente")
 
         return redirect(
             url_for(
@@ -677,15 +1233,17 @@ def panel():
         usuario_id=usuario.id
     ).all()
 
-    deuda_total = sum(
-        consumo.total
-        for consumo in consumos
-    )
+    pagos = pagos_del_cliente(usuario.id)
+    cuenta = calcular_cuenta(usuario.id, consumos, pagos)
+    deuda_total = cuenta["deuda_total"]
 
     return render_template(
         "panel.html",
         usuario=usuario,
-        deuda_total=deuda_total
+        deuda_total=deuda_total,
+        cuenta=cuenta,
+        pagos=pagos,
+        wompi_disponible=wompi_config() is not None
     )
 
 
@@ -809,6 +1367,7 @@ def consumo():
             )
 
         db.session.commit()
+        guardar_respaldo_drive("registro_consumo")
 
         return redirect(
             url_for("panel")
@@ -864,15 +1423,16 @@ def mis_consumos():
     # Calcular deuda
     # ------------------------------------------------------
 
-    deuda_total = sum(
-        consumo_item.total
-        for consumo_item in consumos
-    )
+    pagos = pagos_del_cliente(usuario.id)
+    cuenta = calcular_cuenta(usuario.id, consumos, pagos)
+    deuda_total = cuenta["deuda_total"]
 
     return render_template(
         "mis_consumos.html",
         consumos=consumos,
-        deuda_total=deuda_total
+        deuda_total=deuda_total,
+        cuenta=cuenta,
+        pagos=pagos
     )
 
 
@@ -1022,6 +1582,10 @@ def admin_panel():
     total_productos = len(productos)
 
     total_consumos = len(consumos)
+    cuentas = {u.id: calcular_cuenta(u.id) for u in usuarios}
+    total_cobrado = sum(c["total_pagos"] for c in cuentas.values())
+    total_pendiente = sum(c["deuda_total"] for c in cuentas.values())
+    total_credito = sum(c["credito"] for c in cuentas.values())
 
     return render_template(
 
@@ -1039,7 +1603,11 @@ def admin_panel():
 
         total_productos=total_productos,
 
-        total_consumos=total_consumos
+        total_consumos=total_consumos,
+        cuentas=cuentas,
+        total_cobrado=total_cobrado,
+        total_pendiente=total_pendiente,
+        total_credito=total_credito
     )
 
 
@@ -1106,10 +1674,9 @@ def admin_ver_usuario(usuario_id):
     # Calcular deuda
     # ------------------------------------------------------
 
-    deuda_total = sum(
-        consumo_item.total
-        for consumo_item in consumos
-    )
+    pagos = pagos_del_cliente(usuario.id)
+    cuenta = calcular_cuenta(usuario.id, consumos, pagos)
+    deuda_total = cuenta["deuda_total"]
 
     return render_template(
 
@@ -1119,7 +1686,9 @@ def admin_ver_usuario(usuario_id):
 
         consumos=consumos,
 
-        deuda_total=deuda_total
+        deuda_total=deuda_total,
+        cuenta=cuenta,
+        pagos=pagos
     )
 
 
@@ -1153,12 +1722,18 @@ def admin_eliminar_consumo(consumo_id):
     # ------------------------------------------------------
 
     if consumo:
+        if Pago.query.filter(Pago.usuario_id == consumo.usuario_id,
+                             or_(Pago.estado.in_(["APPROVED", "VOIDED"]),
+                                 Pago.orden_activa.is_not(None))).first():
+            return ("No se puede eliminar un consumo de un cliente con pagos "
+                    "confirmados, anulados o en proceso. Conserva su historial.", 409)
 
         db.session.delete(
             consumo
         )
 
         db.session.commit()
+        guardar_respaldo_drive("eliminacion_consumo")
 
     # ------------------------------------------------------
     # Volver al panel administrativo
@@ -1199,12 +1774,16 @@ def admin_eliminar_usuario(usuario_id):
     # ------------------------------------------------------
 
     if usuario:
+        if Pago.query.filter_by(usuario_id=usuario.id).first():
+            return ("No se puede eliminar un cliente con historial de pagos. "
+                    "Conserva los registros para conciliación.", 409)
 
         db.session.delete(
             usuario
         )
 
         db.session.commit()
+        guardar_respaldo_drive("eliminacion_cliente")
 
     return redirect(
         url_for("admin_panel")
@@ -1280,6 +1859,7 @@ def admin_agregar_producto():
     )
 
     db.session.commit()
+    guardar_respaldo_drive("registro_producto")
 
     return redirect(
         url_for("admin_panel")
@@ -1330,6 +1910,7 @@ def admin_eliminar_producto(producto_id):
         )
 
         db.session.commit()
+        guardar_respaldo_drive("eliminacion_producto")
 
     return redirect(
         url_for("admin_panel")
@@ -1476,5 +2057,5 @@ with app.app_context():
 if __name__ == "__main__":
 
     app.run(
-        debug=True
+        debug=False
     )

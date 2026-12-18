@@ -1,0 +1,26 @@
+<section class="historial-pagos" id="mis-pagos">
+  <h2>Historial de pagos</h2>
+  <p class="pago-subtexto">Pruebas de Wompi; no corresponden a dinero real.</p>
+  {% for p in pagos %}
+  <article class="pago-registro">
+    <div class="pago-registro-fila">
+      <strong>${{ "{:,}".format(p.monto).replace(",", ".") }}</strong>
+      <span class="pago-estado {% if p.estado == 'APPROVED' %}aprobado{% elif p.estado in ['DECLINED','ERROR','VOIDED','EXPIRADO'] %}rechazado{% endif %}">
+        {{ {'APPROVED':'Aprobado','PENDING':'Pendiente','CREADO':'Sin confirmar','DECLINED':'Rechazado','ERROR':'Error','VOIDED':'Anulado','EXPIRADO':'Vencido'}.get(p.estado, p.estado) }}
+      </span>
+    </div>
+    <p class="pago-subtexto">{{ p.fecha.strftime("%d/%m/%Y %H:%M") }} UTC{% if p.metodo %} · {{ p.metodo }}{% endif %}</p>
+    {% if p.transaccion_id %}<p class="pago-id">ID: {{ p.transaccion_id }}</p>{% endif %}
+    {% if p.respaldo_pendiente and session.get("admin") %}<p class="pago-alerta">Respaldo en Drive pendiente</p>{% endif %}
+    {% if request.endpoint == "mis_consumos" and p.transaccion_id %}
+      <form method="POST" action="{{ url_for('consultar_pago') }}">
+        <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <input type="hidden" name="transaccion_id" value="{{ p.transaccion_id }}">
+        <button type="submit" class="pago-revisar">Actualizar estado</button>
+      </form>
+    {% endif %}
+  </article>
+  {% else %}
+  <p class="pago-subtexto">Todavía no hay pagos registrados.</p>
+  {% endfor %}
+</section>

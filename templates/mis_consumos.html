@@ -83,7 +83,7 @@
 
                             <strong>
                                 {{ detalle.cantidad }} ×
-                                {{ detalle.nombre }}
+                                {{ detalle.producto.nombre if detalle.producto else "Producto no disponible" }}
                             </strong>
 
                             <br>
@@ -132,6 +132,14 @@
         <br>
 
 
+        {% include "_historial_pagos.html" %}
+        <form method="POST" action="{{ url_for('consultar_pago') }}" class="consulta-pago">
+            <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+            <label for="transaccion_id">Consultar un pago por ID de Wompi</label>
+            <input id="transaccion_id" name="transaccion_id" type="text" maxlength="120" placeholder="ID de la transacción" required>
+            <button type="submit" class="boton boton-secundario">Consultar estado</button>
+        </form>
+        <br>
         <!-- REGISTRAR CONSUMO -->
 
         <a

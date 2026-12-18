@@ -918,3 +918,28 @@ h1 {
         font-size: 28px;
     }
 }
+/* Pagos en línea: mantiene la paleta y espaciado de Las Delicias. */
+.pago-form { margin: 0; }
+.boton-nequi {
+    width: 100%; border: 0; background: #8b087c; color: #fff;
+    font-family: inherit; font-size: 16px; cursor: pointer;
+    text-align: center; box-sizing: border-box;
+}
+.boton-nequi:hover { background: #710565; }
+.boton-nequi:focus-visible { outline: 3px solid #eda4c7; outline-offset: 3px; }
+.pago-subtexto { font-size: 13px; line-height: 1.5; color: #626262; margin-top: 8px; }
+.pago-credito { color: #216b3d; font-weight: 600; margin-top: 8px; }
+.historial-pagos { margin: 24px 0; text-align: left; }
+.historial-pagos h2 { font-size: 21px; margin-bottom: 6px; }
+.pago-registro { padding: 14px; margin: 10px 0; border: 1px solid #e5e5e5; border-radius: 12px; background: #fff; }
+.pago-registro-fila { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.pago-estado { border-radius: 999px; padding: 4px 9px; font-size: 12px; background: #fff1dc; color: #865719; }
+.pago-estado.aprobado { background: #e3f6e7; color: #216b3d; }
+.pago-estado.rechazado { background: #ffe9e7; color: #9b2925; }
+.pago-id { overflow-wrap: anywhere; font-size: 12px; margin-top: 6px; color: #555; }
+.pago-alerta { color: #965d12; margin-top: 6px; font-size: 12px; }
+.pago-revisar { background: none; border: 0; color: #8b087c; padding: 8px 0 0; cursor: pointer; font-weight: bold; }
+.consulta-pago { display: grid; gap: 10px; margin: 20px 0; text-align: left; }
+.consulta-pago label { font-size: 14px; font-weight: 600; }
+.consulta-pago input { width: 100%; min-width: 0; box-sizing: border-box; border: 1px solid #ddd; border-radius: 8px; padding: 12px; font: inherit; }
+.consulta-pago button { font-family: inherit; font-size: 15px; cursor: pointer; }

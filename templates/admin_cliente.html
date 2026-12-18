@@ -140,10 +140,15 @@
             <h2>
                 ${{ "{:,}".format(deuda_total).replace(",", ".") }}
             </h2>
+            <p class="pago-subtexto">Consumos: ${{ "{:,}".format(cuenta.total_consumos).replace(",", ".") }} · Pagado: ${{ "{:,}".format(cuenta.total_pagos).replace(",", ".") }}</p>
+            {% if cuenta.credito > 0 %}
+                <p class="pago-credito">Saldo a favor: ${{ "{:,}".format(cuenta.credito).replace(",", ".") }}</p>
+            {% endif %}
 
         </div>
 
 
+        {% include "_historial_pagos.html" %}
         <h2>
             📋 Historial de consumos
         </h2>

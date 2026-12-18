@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Estado de pago</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <main class="contenedor">
+    <div class="logo">💳</div>
+    <h1>Estado de tu pago</h1>
+    <p class="pago-subtexto">Wompi Sandbox · Sin dinero real</p>
+    <div class="deuda">
+      <p>{{ mensaje }}</p>
+      {% if pago %}
+        <h2>${{ "{:,}".format(pago.monto).replace(",", ".") }}</h2>
+        <p>Estado: {{ {'APPROVED':'Aprobado','PENDING':'Pendiente','CREADO':'Sin confirmar','DECLINED':'Rechazado','ERROR':'Error','VOIDED':'Anulado','EXPIRADO':'Vencido'}.get(pago.estado, pago.estado) }}</p>
+        {% if pago.transaccion_id %}<p class="pago-id">ID: {{ pago.transaccion_id }}</p>{% endif %}
+      {% endif %}
+    </div>
+    <div class="botones">
+      <a class="boton boton-principal" href="{{ url_for('panel') }}">Volver al panel</a>
+      <a class="boton boton-secundario" href="{{ url_for('mis_consumos') }}#mis-pagos">Ver historial</a>
+    </div>
+    {% if not pago or pago.estado in ['PENDING', 'CREADO'] %}
+      <form method="POST" action="{{ url_for('consultar_pago') }}" class="consulta-pago">
+        <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <label for="transaccion_id">Consultar el estado en Wompi</label>
+        <input id="transaccion_id" name="transaccion_id" type="text" maxlength="120" placeholder="ID de la transacción" value="{{ pago.transaccion_id if pago and pago.transaccion_id else '' }}" required>
+        <button class="boton boton-secundario" type="submit">Consultar estado</button>
+      </form>
+    {% endif %}
+  </main>
+</body>
+</html>

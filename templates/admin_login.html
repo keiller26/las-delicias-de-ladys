@@ -36,6 +36,7 @@
         </p>
 
         <form method="POST">
+                    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
 
             <input
                 type="text"

@@ -120,7 +120,7 @@
 
             <div>
 
-                <p>Ventas</p>
+                <p>Total consumos</p>
 
                 <h2>
                     ${{ "{:,}".format(total_ventas).replace(",", ".") }}
@@ -130,6 +130,20 @@
 
         </div>
 
+        <div class="admin-card">
+            <span class="admin-icon">💳</span>
+            <div><p>Cobrado (Sandbox)</p><h2>${{ "{:,}".format(total_cobrado).replace(",", ".") }}</h2></div>
+        </div>
+        <div class="admin-card">
+            <span class="admin-icon">💰</span>
+            <div><p>Pendiente</p><h2>${{ "{:,}".format(total_pendiente).replace(",", ".") }}</h2></div>
+        </div>
+        {% if total_credito %}
+        <div class="admin-card">
+            <span class="admin-icon">💳</span>
+            <div><p>Saldo a favor</p><h2>${{ "{:,}".format(total_credito).replace(",", ".") }}</h2></div>
+        </div>
+        {% endif %}
     </section>
 
 
@@ -177,6 +191,8 @@
                     <p>
                         🔑 {{ usuario.codigo }}
                     </p>
+                    <p><strong>Deuda: ${{ "{:,}".format(cuentas[usuario.id].deuda_total).replace(",", ".") }}</strong></p>
+                    <p>Pagado: ${{ "{:,}".format(cuentas[usuario.id].total_pagos).replace(",", ".") }}</p>
 
                 </div>
 
@@ -196,6 +212,7 @@
                         action="{{ url_for('admin_eliminar_usuario', usuario_id=usuario.id) }}"
                         onsubmit="return confirm('¿Seguro que deseas eliminar este cliente?');"
                     >
+                    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
 
                         <button
                             type="submit"
@@ -261,6 +278,7 @@
                 action="{{ url_for('admin_agregar_producto') }}"
                 class="producto-form"
             >
+                    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
 
                 <input
                     type="text"
@@ -316,6 +334,7 @@
                     action="{{ url_for('admin_eliminar_producto', producto_id=producto.id) }}"
                     onsubmit="return confirm('¿Seguro que deseas eliminar este producto?');"
                 >
+                    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
 
                     <button
                         type="submit"
@@ -423,6 +442,7 @@
                             action="{{ url_for('admin_eliminar_consumo', consumo_id=consumo.id) }}"
                             onsubmit="return confirm('¿Seguro que deseas eliminar este consumo? Esta acción eliminará este registro de comida y descontará su valor de la deuda del cliente.');"
                         >
+                    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
 
                             <button
                                 type="submit"
