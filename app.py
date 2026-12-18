@@ -611,7 +611,7 @@ def consultar_pago_cliente(usuario_id, txid):
         pago, resultado = conciliar_transaccion(datos, usuario_id=usuario_id)
     except Exception as error:
         db.session.rollback()
-        app.logger.warning("No se pudo consultar Wompi: %s", type(error).__name__)
+        app.logger.warning("No se pudo consultar Wompi: %s HTTP=%s", type(error).__name__, getattr(error, "code", "N/A"))
         return render_template("pago_resultado.html", mensaje="No se pudo verificar el pago todavía. No pagues otra vez hasta consultar su estado.", pago=None)
     if resultado != "OK":
         return render_template("pago_resultado.html", mensaje="No encontramos un pago válido para tu cuenta con ese identificador.", pago=None), 400
