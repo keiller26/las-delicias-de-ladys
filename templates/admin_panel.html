@@ -63,7 +63,7 @@
 
             <div>
 
-                <p>Clientes</p>
+                <p>Clientes activos</p>
 
                 <h2>
                     {{ usuarios|length }}
@@ -120,7 +120,7 @@
 
             <div>
 
-                <p>Total consumos</p>
+                <p>Consumos activos</p>
 
                 <h2>
                     ${{ "{:,}".format(total_ventas).replace(",", ".") }}
@@ -132,7 +132,7 @@
 
         <div class="admin-card">
             <span class="admin-icon">💳</span>
-            <div><p>Cobrado{% if not es_produccion %} (Sandbox){% endif %}</p><h2>${{ "{:,}".format(total_cobrado).replace(",", ".") }}</h2></div>
+            <div><p>Cobrado (clientes activos){% if not es_produccion %} · Sandbox{% endif %}</p><h2>${{ "{:,}".format(total_cobrado).replace(",", ".") }}</h2></div>
         </div>
         <div class="admin-card">
             <span class="admin-icon">💰</span>
@@ -248,6 +248,21 @@
 
 
     <!-- ================================================= -->
+    {% if archivados %}
+    <section class="admin-section">
+        <h2>Clientes de prueba archivados ({{ archivados|length }})</h2>
+        <p>Excluidos de clientes, consumos y saldos activos. Se conservan los pagos y el historial.</p>
+        <p><strong>Pagos registrados de pruebas archivadas: ${{ "{:,}".format(pagos_archivados).replace(",", ".") }}</strong></p>
+        {% for u in archivados %}
+        <div class="pago-registro">
+            <strong>{{ u.nombre }} · ID {{ u.id }}</strong>
+            <p>Consumos: ${{ "{:,}".format(cuentas_archivadas[u.id].total_consumos).replace(",", ".") }} · Pagado: ${{ "{:,}".format(cuentas_archivadas[u.id].total_pagos).replace(",", ".") }}</p>
+            <p>Saldo archivado: ${{ "{:,}".format(cuentas_archivadas[u.id].deuda_total).replace(",", ".") }}{% if cuentas_archivadas[u.id].credito %} · Crédito: ${{ "{:,}".format(cuentas_archivadas[u.id].credito).replace(",", ".") }}{% endif %}</p>
+            <a class="btn-ver" href="{{ url_for('admin_ver_usuario', usuario_id=u.id) }}">Ver historial archivado</a>
+        </div>
+        {% endfor %}
+    </section>
+    {% endif %}
     <!-- PRODUCTOS -->
     <!-- ================================================= -->
 

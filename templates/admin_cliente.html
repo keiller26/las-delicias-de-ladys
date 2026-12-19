@@ -148,6 +148,23 @@
         </div>
 
 
+        {% if archivado %}
+        <div class="pago-registro pago-alerta">
+            Cuenta de prueba archivada. No aparece en las cifras activas; conserva sus movimientos y no permite iniciar sesión.
+        </div>
+        {% endif %}
+        {% if archivo_permitido %}
+        <section class="pago-registro">
+            <h2>{{ "Reactivar cuenta de prueba" if archivado else "Archivar cliente de prueba" }}</h2>
+            <p class="pago-subtexto">Cliente #{{ usuario.id }}. No borra transacciones, no devuelve dinero y no libera su teléfono registrado.</p>
+            <form method="POST" action="{{ url_for('admin_archivar_prueba', usuario_id=usuario.id) }}" class="consulta-pago">
+                <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+                <input type="hidden" name="accion" value="{{ 'reactivar' if archivado else 'archivar' }}">
+                <label><input type="checkbox" name="confirmar" value="1" style="width:auto" required> Confirmo que es la cuenta de prueba que deseo {{ "reactivar" if archivado else "archivar" }}.</label>
+                <button class="boton boton-secundario" type="submit">{{ "Reactivar cuenta" if archivado else "Archivar cliente de prueba" }}</button>
+            </form>
+        </section>
+        {% endif %}
         {% include "_admin_breb.html" %}
         {% include "_historial_pagos.html" %}
         <h2>

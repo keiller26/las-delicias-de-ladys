@@ -360,6 +360,26 @@ class PagoBreb(db.Model):
         return None
 
 
+class ClientePruebaArchivado(db.Model):
+    """Marca persistente de archivo, sin eliminar ni alterar los registros de pagos."""
+    usuario_id = db.Column(db.Integer, db.ForeignKey("usuario.id", ondelete="RESTRICT"), primary_key=True)
+    fecha = db.Column(db.DateTime, nullable=False)
+    archivado_por = db.Column(db.String(100), nullable=False)
+    reactivado = db.Column(db.DateTime, nullable=True)
+    reactivado_por = db.Column(db.String(100), nullable=True)
+
+
+def cliente_archivado(usuario_id):
+    marca = db.session.get(ClientePruebaArchivado, usuario_id, populate_existing=True)
+    return marca is not None and marca.reactivado is None
+
+
+def archivo_prueba_permitido(usuario_id):
+    # La administradora autoriza un único ID por configuración. Por defecto,
+    # ningún cliente puede archivarse o reactivarse desde las rutas nuevas.
+    return os.environ.get("ARCHIVAR_CLIENTE_PRUEBA_ID", "").strip() == str(usuario_id)
+
+
 def validar_entorno_bd():
     marca = db.session.get(EntornoBD, 1)
     if marca and marca.ambiente != WOMPI_AMBIENTE:
@@ -653,6 +673,8 @@ def iniciar_pago():
         return render_template("pago_resultado.html", mensaje="Pagos en línea aún no configurados. Contacta a la administradora.", pago=None), 503
 
     Usuario.query.filter_by(id=usuario.id).with_for_update().one()
+    if cliente_archivado(usuario.id):
+        return redirect(url_for("login"))
     pendientes = Pago.query.filter_by(usuario_id=usuario.id, ambiente=WOMPI_AMBIENTE, estado="PENDING").first()
     pendientes = pendientes or PagoIntento.query.join(Pago).filter(
         Pago.usuario_id == usuario.id, Pago.ambiente == WOMPI_AMBIENTE, PagoIntento.estado == "PENDING"
@@ -870,6 +892,8 @@ def pago_breb():
     uid = usuario.id
     if request.method == "POST":
         Usuario.query.filter_by(id=uid).with_for_update().one()
+        if cliente_archivado(uid):
+            return redirect(url_for("login"))
         if PagoBreb.query.filter_by(usuario_id=uid, estado="PENDING", ambiente=WOMPI_AMBIENTE).first():
             flash("Ya informaste una transferencia. Espera la revisión antes de informar otra.", "error")
             return redirect(url_for("pago_breb"))
@@ -899,6 +923,9 @@ def admin_registrar_breb(usuario_id):
         return redirect(url_for("admin_login"))
     usuario = Usuario.query.filter_by(id=usuario_id).with_for_update().first_or_404()
     destino = url_for("admin_ver_usuario", usuario_id=usuario_id) + "#breb-gestion"
+    if cliente_archivado(usuario_id):
+        flash("No se pueden registrar pagos nuevos en una cuenta archivada.", "error")
+        return redirect(destino)
     if not breb_config():
         flash("Bre-B no está configurado para registros nuevos.", "error")
         return redirect(destino)
@@ -1019,6 +1046,7 @@ def guardar_respaldo_drive(evento):
                 "id": usuario.id,
                 "nombre": usuario.nombre,
                 "telefono": usuario.telefono,
+                "archivado_prueba": cliente_archivado(usuario.id),
                 "saldo": cuenta["deuda_total"],
                 "credito": cuenta["credito"],
                 "total_consumos": cuenta["total_consumos"],
@@ -1051,8 +1079,9 @@ def guardar_respaldo_drive(evento):
             for p in Producto.query.order_by(Producto.id).all()
         ]
 
+        activos = [c for c in clientes if not c["archivado_prueba"]]
         respaldo = {
-            "version": 4,
+            "version": 5,
             "tipo": "respaldo_fiados_produccion" if ES_PRODUCCION else "respaldo_fiados_sandbox",
             "ambiente_pagos": WOMPI_AMBIENTE,
             "evento": evento,
@@ -1061,6 +1090,20 @@ def guardar_respaldo_drive(evento):
             "saldo_total": sum(c["saldo"] for c in clientes),
             "total_pagos": sum(c["total_pagos"] for c in clientes),
             "total_creditos": sum(c["credito"] for c in clientes),
+            "activos": {
+                "cantidad_clientes": len(activos),
+                "saldo_total": sum(c["saldo"] for c in activos),
+                "total_pagos": sum(c["total_pagos"] for c in activos),
+                "total_creditos": sum(c["credito"] for c in activos),
+            },
+            "archivo_pruebas": [
+                {"usuario_id": marca.usuario_id,
+                 "fecha_utc": marca.fecha.isoformat() + "Z",
+                 "archivado_por": marca.archivado_por,
+                 "reactivado_utc": marca.reactivado.isoformat() + "Z" if marca.reactivado else None,
+                 "reactivado_por": marca.reactivado_por}
+                for marca in ClientePruebaArchivado.query.all()
+            ],
             "clientes": clientes,
             "productos": productos
         }
@@ -1131,7 +1174,7 @@ def usuario_actual():
         session["usuario_id"]
     )
 
-    if not usuario:
+    if not usuario or cliente_archivado(usuario.id):
 
         session.clear()
 
@@ -1427,9 +1470,9 @@ def login():
                 codigo=codigo
             ).first()
 
-            if not usuario:
+            if not usuario or cliente_archivado(usuario.id):
 
-                return "Código incorrecto."
+                return "Código incorrecto o cuenta inactiva."
 
             # ------------------------------------------------
             # La llave siempre permite entrar.
@@ -1464,6 +1507,9 @@ def login():
         # --------------------------------------------------
         # Verificar que tenga contraseña
         # --------------------------------------------------
+
+        if cliente_archivado(usuario.id):
+            return "Cuenta inactiva. Contacta a la administradora.", 403
 
         if not usuario.password:
 
@@ -1587,6 +1633,10 @@ def consumo():
     # ======================================================
 
     if request.method == "POST":
+
+        Usuario.query.filter_by(id=usuario.id).with_for_update().one()
+        if cliente_archivado(usuario.id):
+            return redirect(url_for("login"))
 
         total = 0
 
@@ -1840,9 +1890,11 @@ def admin_panel():
     # Clientes
     # ------------------------------------------------------
 
-    usuarios = Usuario.query.order_by(
-        Usuario.id.desc()
-    ).all()
+    archivados_ids = {m.usuario_id for m in ClientePruebaArchivado.query.filter_by(reactivado=None).all()}
+    todos = Usuario.query.order_by(Usuario.id.desc()).all()
+    usuarios = [u for u in todos if u.id not in archivados_ids]
+    archivados = [u for u in todos if u.id in archivados_ids]
+    cuentas_archivadas = {u.id: calcular_cuenta(u.id) for u in archivados}
 
     # ------------------------------------------------------
     # Productos
@@ -1856,7 +1908,7 @@ def admin_panel():
     # Consumos
     # ------------------------------------------------------
 
-    consumos = Consumo.query.order_by(
+    consumos = Consumo.query.filter(~Consumo.usuario_id.in_(archivados_ids)).order_by(
         Consumo.id.desc()
     ).all()
 
@@ -1906,6 +1958,9 @@ def admin_panel():
         "admin_panel.html",
 
         usuarios=usuarios,
+        archivados=archivados,
+        cuentas_archivadas=cuentas_archivadas,
+        pagos_archivados=sum(c["total_pagos"] for c in cuentas_archivadas.values()),
 
         productos=productos,
 
@@ -1997,6 +2052,8 @@ def admin_ver_usuario(usuario_id):
 
         "admin_cliente.html",
 
+        archivado=cliente_archivado(usuario.id),
+        archivo_permitido=archivo_prueba_permitido(usuario.id),
         hoy=fecha_colombia().isoformat(),
         breb_pendiente=any(isinstance(p, PagoBreb) and p.estado == "PENDING" for p in pagos),
         usuario=usuario,
@@ -2007,6 +2064,54 @@ def admin_ver_usuario(usuario_id):
         cuenta=cuenta,
         pagos=pagos
     )
+
+
+# ==========================================================
+# ARCHIVO DE CLIENTES DE PRUEBA
+# ==========================================================
+
+@app.route("/admin/usuario/<int:usuario_id>/archivo-prueba", methods=["POST"])
+def admin_archivar_prueba(usuario_id):
+    if not admin_requerido():
+        return redirect(url_for("admin_login"))
+    if not archivo_prueba_permitido(usuario_id):
+        return "El archivo temporal no está habilitado para este cliente.", 403
+    usuario = Usuario.query.filter_by(id=usuario_id).with_for_update().first_or_404()
+    destino = url_for("admin_ver_usuario", usuario_id=usuario.id)
+    accion = request.form.get("accion")
+    if request.form.get("confirmar") != "1" or accion not in {"archivar", "reactivar"}:
+        return "Confirma explícitamente la operación.", 400
+    marca = db.session.get(ClientePruebaArchivado, usuario_id)
+    archivado = marca is not None and marca.reactivado is None
+    if accion == "archivar" and not archivado:
+        if marca is None:
+            marca = ClientePruebaArchivado(usuario_id=usuario_id)
+            db.session.add(marca)
+        marca.fecha = ahora_utc()
+        marca.archivado_por = ADMIN_USUARIO[:100]
+        marca.reactivado = None
+        marca.reactivado_por = None
+    elif accion == "reactivar" and archivado:
+        marca.reactivado = ahora_utc()
+        marca.reactivado_por = ADMIN_USUARIO[:100]
+    else:
+        flash("El cliente ya tiene ese estado.", "ok")
+        return redirect(destino)
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        flash("No se pudo guardar el cambio. Revisa el estado.", "error")
+        return redirect(destino)
+    try:
+        respaldo = guardar_respaldo_drive("archivo_cliente_prueba" if accion == "archivar" else "reactivacion_cliente_prueba")
+    except Exception:
+        db.session.rollback()
+        respaldo = False
+    flash("Cliente archivado. Sus movimientos se conservaron." if accion == "archivar" else "Cliente reactivado.", "ok")
+    if not respaldo:
+        flash("El cambio está guardado en la base, pero el respaldo en Drive no se pudo confirmar. Haz un respaldo PostgreSQL.", "error")
+    return redirect(destino)
 
 
 # ==========================================================
@@ -2040,7 +2145,7 @@ def admin_eliminar_consumo(consumo_id):
 
     if consumo:
         Usuario.query.filter_by(id=consumo.usuario_id).with_for_update().one()
-        if Pago.query.filter_by(usuario_id=consumo.usuario_id).first() or PagoBreb.query.filter_by(usuario_id=consumo.usuario_id).first():
+        if cliente_archivado(consumo.usuario_id) or Pago.query.filter_by(usuario_id=consumo.usuario_id).first() or PagoBreb.query.filter_by(usuario_id=consumo.usuario_id).first():
             return ("No se puede eliminar un consumo de un cliente con historial de órdenes de pago. "
                     "Conserva el historial y revisa cualquier ajuste con la administradora.", 409)
 
@@ -2091,7 +2196,7 @@ def admin_eliminar_usuario(usuario_id):
 
     if usuario:
         Usuario.query.filter_by(id=usuario.id).with_for_update().one()
-        if Pago.query.filter_by(usuario_id=usuario.id).first() or PagoBreb.query.filter_by(usuario_id=usuario.id).first():
+        if db.session.get(ClientePruebaArchivado, usuario.id) or Pago.query.filter_by(usuario_id=usuario.id).first() or PagoBreb.query.filter_by(usuario_id=usuario.id).first():
             return ("No se puede eliminar un cliente con historial de pagos. "
                     "Conserva los registros para conciliación.", 409)
 
